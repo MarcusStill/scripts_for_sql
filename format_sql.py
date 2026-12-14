@@ -1,3 +1,6 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
 """
 Скрипт приведения SQL-файлов к регламенту Greenplum (проект КХД).
 Регламент: Правила оформления Greenplum.docx:
@@ -116,7 +119,8 @@ def format_tokens_in_code_segment(segment: str, applied_rules: Set[str]) -> str:
 def format_plpgsql_body(body: str, applied_rules: Set[str]) -> str:
     """
     Форматирование процедурного блока PL/pgSQL (SQLS-MAN-15):
-    - do, begin, end, declare располагаются строго с 1-й позиции (отступ 0).
+    - do, $tag$, begin, end располагаются строго с 1-й позиции (отступ 0).
+    - Между $tag$ и begin пустая строка не ставится.
     - Операторы внутри begin ... end сдвигаются на 2 пробела.
     - Аргументы вызовов функций (perform func(...)) сдвигаются на 4 пробела.
     """
@@ -130,13 +134,15 @@ def format_plpgsql_body(body: str, applied_rules: Set[str]) -> str:
 
     for line in lines:
         stripped = line.strip()
+        # Пропускаем пустые строки в самом начале (до begin)
         if not stripped:
-            formatted_lines.append("")
+            if in_body:
+                formatted_lines.append("")
             continue
 
         lower_line = stripped.lower()
 
-        # Корневые границы блока — строго с 0-й позиции (1-я колонка строки)
+        # Границы объявления и начала блока
         if lower_line in ("begin", "declare") or lower_line.startswith(("begin ", "declare ")):
             formatted_lines.append(stripped)
             in_body = True
@@ -147,11 +153,9 @@ def format_plpgsql_body(body: str, applied_rules: Set[str]) -> str:
             in_body = False
             continue
 
-        # Внутренность блока begin ... end
         if in_body:
-            base_indent = 2  # Сдвиг на 2 пробела согласно SQLS-MAN-15
+            base_indent = 2  # Отступ 2 пробела для PL/pgSQL (SQLS-MAN-15)
 
-            # Для аргументов внутри perform (...) делаем отступ 4 пробела
             if in_paren_depth > 0:
                 if stripped.startswith(");"):
                     cur_indent = base_indent
@@ -166,11 +170,11 @@ def format_plpgsql_body(body: str, applied_rules: Set[str]) -> str:
 
             formatted_lines.append(" " * cur_indent + stripped)
         else:
-            # Вне begin ... end (например, комментарии или заголовок)
             formatted_lines.append(stripped)
 
     applied_rules.add("SQLS-MAN-15")
-    return "\n" + "\n".join(formatted_lines) + "\n"
+    # Соединяем без лишней пустой строки перед begin
+    return "\n" + "\n".join(formatted_lines).strip() + "\n"
 
 def tokenize_and_transform_sql(content: str, applied_rules: Set[str]) -> str:
     token_pattern = re.compile(
