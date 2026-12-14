@@ -34,11 +34,11 @@ SQL_KEYWORDS = {
     "distributed", "replicated", "randomly", "partition", "default", "primary", "key",
     "constraint", "check", "unique", "perform", "language", "plpgsql", "do", "returns",
     "comment", "column", "desc", "asc", "nulls", "first", "last", "set", "except",
-    # Типы данных
+    # Типы данных (SQLS-CAP-6)
     "int", "integer", "bigint", "smallint", "numeric", "decimal", "float", "double", "real",
     "char", "varchar", "text", "boolean", "date", "timestamp", "timestamptz", "bytea",
     "json", "jsonb", "uuid", "serial", "bigserial", "array", "interval",
-    # Встроенные функции
+    # Встроенные функции (SQLS-CAP-3)
     "coalesce", "nullif", "sum", "count", "avg", "min", "max", "row_number", "rank",
     "dense_rank", "lag", "lead", "first_value", "last_value", "cast", "convert",
     "substring", "trim", "upper", "lower", "length", "date_trunc", "extract",
@@ -66,15 +66,14 @@ RULE_DESCRIPTIONS = {
     "SQLS-REF-4": "Удаление избыточных двойных кавычек вокруг идентификаторов",
     "SQLS-EXP-1": "Замена оператора '!=' на '<>'",
     "SQLS-LAY-10": "Перенос запятых в конец строк (trailing commas)",
-    "SQLS-LAY-14": "Точка с запятой в конце строки без пробела перед ней",
+    "SQLS-LAY-14": "Удаление пробелов перед точкой с запятой в конце строки",
     "SQLS-LAY-16": "Удаление пробелов вокруг оператора '::'",
     "SQLS-LAY-23/24": "Нормализация пустых строк",
     "SQLS-IND-1": "Замена табуляций на 4 пробела и форматирование запросов",
-    "SQLS-IND-9": "Сохранение исходного форматирования внутри многострочных строковых литералов",
+    "SQLS-IND-9": "Сохранение исходных отступов внутри многострочных строковых литералов",
     "SQLS-MAN-15": "Иерархические отступы (2 пробела) в PL/pgSQL",
     "SQLS-MAN-18": "Корректное разделение логических блоков пустой строкой"
 }
-
 
 def unquote_safe_identifiers(sql_part: str, applied_rules: Set[str]) -> str:
     def repl(m):
@@ -85,7 +84,6 @@ def unquote_safe_identifiers(sql_part: str, applied_rules: Set[str]) -> str:
         return m.group(0)
 
     return re.sub(r'"([a-z_][a-z0-9_]*)"', repl, sql_part)
-
 
 def format_tokens_in_code_segment(segment: str, applied_rules: Set[str]) -> str:
     if "!=" in segment:
@@ -118,14 +116,13 @@ def format_tokens_in_code_segment(segment: str, applied_rules: Set[str]) -> str:
     segment = unquote_safe_identifiers(segment, applied_rules)
     return segment
 
-
 def format_plpgsql_body(body: str, applied_rules: Set[str]) -> str:
     """
-    Форматирование процедурного блока PL/pgSQL (SQLS-MAN-15, SQLS-MAN-18):
+    Форматирование процедурного блока PL/pgSQL (SQLS-MAN-15, SQLS-MAN-18, SQLS-IND-9):
     - begin и end располагаются строго с 1-й позиции (отступ 0).
     - Сразу после begin и перед end НЕТ пустых строк.
     - Операторы внутри begin ... end сдвигаются на 2 пробела.
-    - Вложенные параметры (например perform) сдвигаются на 4 пробела.
+    - Строковые литералы не форматируются построчно (SQLS-IND-9).
     """
     lines = body.splitlines()
     if not lines:
@@ -134,14 +131,27 @@ def format_plpgsql_body(body: str, applied_rules: Set[str]) -> str:
     formatted_lines = []
     in_paren_depth = 0
     in_body = False
+    in_multiline_string = False
 
     for line in lines:
+        # Если находимся внутри многострочного литерала ('...'), сохраняем строку без изменений отступа
+        if in_multiline_string:
+            formatted_lines.append(line)
+            # Считаем неэкранированные одинарные кавычки
+            num_quotes = len(re.findall(r"'", line.replace("''", "")))
+            if num_quotes % 2 == 1:
+                in_multiline_string = False
+            continue
+
         stripped = line.strip()
 
-        # Пропускаем пустые строки до begin
+        # Проверяем, не начинается ли здесь многострочный литерал
+        clean_line = stripped.replace("''", "")
+        if clean_line.count("'") % 2 == 1:
+            in_multiline_string = True
+
         if not stripped:
             if in_body:
-                # Добавляем пустую строку только если предыдущая строка не была пустой и не была begin
                 if formatted_lines and formatted_lines[-1] != "" and formatted_lines[-1] != "begin":
                     formatted_lines.append("")
             continue
@@ -154,9 +164,8 @@ def format_plpgsql_body(body: str, applied_rules: Set[str]) -> str:
             in_body = True
             continue
 
-        # Граница конца блока: склеиваем end и tag, если они были разорваны
+        # Граница конца блока
         if lower_line.startswith("end;") or lower_line == "end" or lower_line.startswith("end "):
-            # Удаляем случайную пустую строку прямо перед end (SQLS-MAN-18)
             while formatted_lines and formatted_lines[-1] == "":
                 formatted_lines.pop()
             formatted_lines.append(stripped.lower())
@@ -164,7 +173,7 @@ def format_plpgsql_body(body: str, applied_rules: Set[str]) -> str:
             continue
 
         if in_body:
-            base_indent = 2  # SQLS-MAN-15
+            base_indent = 2  # SQLS-MAN-15: 2 пробела для тела PL/pgSQL
 
             if in_paren_depth > 0:
                 if stripped.startswith(");"):
@@ -182,24 +191,23 @@ def format_plpgsql_body(body: str, applied_rules: Set[str]) -> str:
         else:
             formatted_lines.append(stripped)
 
-    # Убираем trailing пустые строки в конце тела
     while formatted_lines and formatted_lines[-1] == "":
         formatted_lines.pop()
 
     applied_rules.add("SQLS-MAN-15")
     return "\n" + "\n".join(formatted_lines) + "\n"
 
-
 def tokenize_and_transform_sql(content: str, applied_rules: Set[str]) -> str:
     """
-    Разбивает файл с соблюдением SQLS-IND-9 (пропуск изменений внутри литералов).
+    Разбивает файл с приоритетом строковых литералов (SQLS-IND-9).
+    Одинарные кавычки парсятся ПЕРВЫМИ, чтобы 'DO $$ ... $$' не разрывалось.
     """
     token_pattern = re.compile(
-        r"('(?:''|[^'])*')|"  # Одинарные кавычки (строковые литералы / динамический SQL)
-        r"(--[^\r\n]*)|"  # Однострочные комментарии
-        r"(/\*[\s\S]*?\*/)|"  # Многострочные комментарии
-        r"(\$\$[\s\S]*?\$\$)|"  # Dollar-quoting анонимных блоков
-        r"(\$\w+\$[\s\S]*?\$\w+\$)"  # Именованные dollar-quoting ($tag$...)
+        r"('(?:''|[^'])*')|"                   # 1. Строковые литералы (ПРИОРИТЕТ)
+        r"(--[^\r\n]*)|"                     # 2. Однострочные комментарии
+        r"(/\*[\s\S]*?\*/)|"               # 3. Многострочные комментарии
+        r"(\$\$[\s\S]*?\$\$)|"           # 4. Dollar-quoting ($$...$$)
+        r"(\$\w+\$[\s\S]*?\$\w+\$)"    # 5. Dollar-quoting ($tag$...$tag$)
     )
 
     last_end = 0
@@ -212,21 +220,28 @@ def tokenize_and_transform_sql(content: str, applied_rules: Set[str]) -> str:
 
         token = match.group(0)
 
-        # Обработка анонимных блоков DO $tag$ ... $tag$
-        if (token.startswith("$$") and token.endswith("$$")) or (token.startswith("$") and "$" in token[1:]):
+        # 1. Строковый литерал ('...'): сохраняем внутренние отступы (SQLS-IND-9)
+        if token.startswith("'"):
+            chunk_lit = token
+            # Внутри литерала правим только CamelCase системных процедур ядра
+            for func_lower, func_camel in CUSTOM_FUNC_MAP.items():
+                chunk_lit = re.sub(r'\b' + re.escape(func_lower) + r'\b', func_camel, chunk_lit, flags=re.IGNORECASE)
+            chunks.append(chunk_lit)
+            applied_rules.add("SQLS-IND-9")
+
+        # 2. Анонимный процедурный блок ($$...$$ или $tag$...$tag$)
+        elif (token.startswith("$$") and token.endswith("$$")) or (token.startswith("$") and "$" in token[1:]):
             tag_match = re.match(r"^(\$[a-zA-Z0-9_]*\$)([\s\S]*)(\$[a-zA-Z0-9_]*\$)$", token)
             if tag_match:
                 open_tag, body, close_tag = tag_match.groups()
-                # Рекурсивно форматируем SQL код внутри DO блока
+                # Рекурсивно форматируем SQL код
                 formatted_body = tokenize_and_transform_sql(body, applied_rules)
                 # Выравниваем отступы PL/pgSQL
                 formatted_body = format_plpgsql_body(formatted_body, applied_rules)
 
-                # Приводим теги к нижнему регистру и проверяем чтобы end и close_tag были на одной строке
                 open_t = open_tag.lower()
                 close_t = close_tag.lower()
 
-                # Если body заканчивается на 'end', аккуратно склеиваем в 'end; close_tag;'
                 b_str = formatted_body.rstrip()
                 if b_str.endswith("end"):
                     formatted_body = b_str + ";\n"
@@ -234,14 +249,6 @@ def tokenize_and_transform_sql(content: str, applied_rules: Set[str]) -> str:
                 chunks.append(f"{open_t}{formatted_body}{close_t}")
             else:
                 chunks.append(token)
-        elif token.startswith("'"):
-            # SQLS-IND-9: Строковые литералы (включая SQL внутри) не ломаем отступами!
-            # Делаем только безопасную замену операторов и известных функций ядра
-            chunk_lit = token
-            for func_lower, func_camel in CUSTOM_FUNC_MAP.items():
-                chunk_lit = re.sub(r'\b' + re.escape(func_lower) + r'\b', func_camel, chunk_lit, flags=re.IGNORECASE)
-            chunks.append(chunk_lit)
-            applied_rules.add("SQLS-IND-9")
         else:
             chunks.append(token)
 
@@ -252,22 +259,113 @@ def tokenize_and_transform_sql(content: str, applied_rules: Set[str]) -> str:
 
     return "".join(chunks)
 
+def _find_matching_paren(text: str, open_pos: int) -> int:
+    """Индекс парной закрывающей скобки для open_pos (символ '('), либо -1."""
+    depth = 0
+    i = open_pos
+    in_squote = False
+    in_dquote = False
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_squote:
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_squote = False
+        elif in_dquote:
+            if ch == '"':
+                if i + 1 < n and text[i + 1] == '"':
+                    i += 2
+                    continue
+                in_dquote = False
+        else:
+            if ch == "'":
+                in_squote = True
+            elif ch == '"':
+                in_dquote = True
+            elif ch == '-' and i + 1 < n and text[i + 1] == '-':
+                nl = text.find('\n', i)
+                if nl == -1:
+                    return -1
+                i = nl
+            elif ch == '/' and i + 1 < n and text[i + 1] == '*':
+                end = text.find('*/', i + 2)
+                if end == -1:
+                    return -1
+                i = end + 1
+            elif ch == '(':
+                depth += 1
+            elif ch == ')':
+                depth -= 1
+                if depth == 0:
+                    return i
+        i += 1
+    return -1
+
+
+# Признаки того, что строка тела НЕ является простым объявлением колонки.
+_NON_COLUMN_LINE_PREFIXES = (
+    'partition ', 'like ', 'inherits ', 'with ', 'distributed ',
+    'using ', 'constraint ', 'primary ', 'foreign ', 'unique ',
+    'check ', 'exclude ', 'not ', 'default ', 'null ', 'references ',
+    'collate ', 'generated ', 'on ', 'match ', 'initially ', 'deferrable ',
+)
+_NON_COLUMN_FIRST_TOKENS = {
+    'not', 'null', 'default', 'constraint', 'primary', 'foreign',
+    'references', 'check', 'unique', 'generated', 'collate',
+}
+
+
+def _is_safe_column_body(body: str) -> bool:
+    """True, если body — плоский список 'col type [constraints],' по одной на строку."""
+    for line in body.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        low = s.lower()
+        if any(low.startswith(p) for p in _NON_COLUMN_LINE_PREFIXES):
+            return False
+        col_expr = s[:-1].strip() if s.endswith(',') else s
+        parts = col_expr.split(None, 1)
+        if len(parts) < 2:
+            return False
+        if parts[0].lower() in _NON_COLUMN_FIRST_TOKENS:
+            return False
+    return True
+
 
 def align_create_table_ddl(text: str, applied_rules: Set[str]) -> str:
-    ct_pattern = re.compile(
-        r'(create\s+table\s+(?:if\s+not\s+exists\s+)?)([a-zA-Z0-9_\.]+)\s*\(([\s\S]*?)\)\s*(with\s*\([^\)]*\))?\s*(distributed\s+by\s*\([^\)]*\))?\s*;',
+    ct_header = re.compile(
+        r'(?P<kw>create\s+table\s+(?:if\s+not\s+exists\s+)?)'
+        r'(?P<name>[a-zA-Z0-9_\.]+)\s*\(',
         re.IGNORECASE
     )
 
-    def _format_ct(match):
-        header = match.group(1).lower().strip()
-        tbl_name = match.group(2).strip()
-        body = match.group(3)
-        with_clause = match.group(4)
-        dist_clause = match.group(5)
+    out_parts: List[str] = []
+    last = 0
+
+    for m in ct_header.finditer(text):
+        if m.start() < last:
+            continue
+        open_pos = m.end() - 1
+        if open_pos < 0 or open_pos >= len(text) or text[open_pos] != '(':
+            continue
+        close_pos = _find_matching_paren(text, open_pos)
+        if close_pos == -1:
+            continue
+
+        header = m.group('kw').lower().strip()
+        tbl_name = m.group('name').strip()
+        body = text[open_pos + 1:close_pos]
+
+        if not _is_safe_column_body(body):
+            # Не трогаем: слишком сложная/нестандартная структура тела
+            continue
 
         raw_lines = body.splitlines()
-        cols = []
+        cols: List[Tuple[str, str]] = []
         for line in raw_lines:
             s = line.strip()
             if not s:
@@ -277,50 +375,44 @@ def align_create_table_ddl(text: str, applied_rules: Set[str]) -> str:
             parts = col_expr.split(None, 1)
             if len(parts) == 2:
                 col_name, col_type = parts[0], parts[1]
-                if col_name.startswith('"') and col_name.endswith('"'):
+                if col_name.startswith('"') and col_name.endswith('"') and len(col_name) >= 2:
                     col_name = col_name[1:-1]
                     applied_rules.add("SQLS-REF-4")
                 cols.append((col_name, col_type.lower()))
             else:
                 cols.append((col_expr, ""))
 
-        if cols:
-            max_col_len = max(len(c[0]) for c in cols if c[1])
-            col_width = max(max_col_len + 1, 32)
-            total = len(cols)
-            formatted_lines = []
-            for i, (name, c_type) in enumerate(cols):
-                comma = "," if i < total - 1 else ""
-                if c_type:
-                    formatted_lines.append(f"    {name:<{col_width}}{c_type}{comma}")
-                else:
-                    formatted_lines.append(f"    {name}{comma}")
-            body_formatted = "\n".join(formatted_lines)
-            applied_rules.add("SQLS-IND-1")
-            applied_rules.add("SQLS-LAY-10")
-        else:
-            body_formatted = body
+        if not cols:
+            continue
 
-        res = f"{header} {tbl_name}(\n{body_formatted}\n)"
-        if with_clause:
-            res += f"\n{with_clause.lower()}"
-        if dist_clause:
-            dist_clean = unquote_safe_identifiers(dist_clause.lower(), applied_rules)
-            dist_clean = re.sub(r'distributed\s+by\s*\(', 'distributed by (', dist_clean)
-            res += f"\n{dist_clean}"
-        res += "\n;"
-        return res
+        max_col_len = max(len(c[0]) for c in cols if c[1])
+        col_width = max(max_col_len + 1, 32)
+        total = len(cols)
+        formatted_lines = []
+        for i, (name, c_type) in enumerate(cols):
+            comma = "," if i < total - 1 else ""
+            if c_type:
+                formatted_lines.append(f"    {name:<{col_width}}{c_type}{comma}")
+            else:
+                formatted_lines.append(f"    {name}{comma}")
+        body_formatted = "\n".join(formatted_lines)
+        applied_rules.add("SQLS-IND-1")
+        applied_rules.add("SQLS-LAY-10")
 
-    return ct_pattern.sub(_format_ct, text)
+        new_segment = f"{header} {tbl_name}(\n{body_formatted}\n)"
+        out_parts.append(text[last:m.start()])
+        out_parts.append(new_segment)
+        last = close_pos + 1
 
+    out_parts.append(text[last:])
+    return ''.join(out_parts)
 
 def clean_whitespaces_and_empty_lines(text: str, applied_rules: Set[str]) -> str:
     if '\t' in text:
         applied_rules.add("SQLS-IND-1")
         text = text.replace('\t', '    ')
 
-    # Склеиваем разорванные end и теги долларов:
-    # "end\n$$;" -> "end $$;"
+    # Склеиваем разорванные end и закрывающие теги (end\n$$; -> end $$;)
     text = re.sub(r'\bend\s*\n\s*(\$[a-zA-Z0-9_]*\$;)', r'end \1', text, flags=re.IGNORECASE)
 
     lines = [line.rstrip() for line in text.splitlines()]
@@ -337,7 +429,6 @@ def clean_whitespaces_and_empty_lines(text: str, applied_rules: Set[str]) -> str
         text = new_text
 
     return text.strip() + "\n"
-
 
 def process_file_content(content: str) -> Tuple[str, List[str]]:
     applied_rules: Set[str] = set()
@@ -356,7 +447,6 @@ def process_file_content(content: str) -> Tuple[str, List[str]]:
 
     rules_sorted = sorted(list(applied_rules))
     return res, rules_sorted
-
 
 def process_directory(root_dir: str, dry_run: bool = False, verbose: bool = True) -> List[Dict]:
     report_entries = []
@@ -418,7 +508,6 @@ def process_directory(root_dir: str, dry_run: bool = False, verbose: bool = True
 
     return report_entries
 
-
 def save_reports(report_entries: List[Dict], log_txt_path: str, log_json_path: str = None):
     with open(log_txt_path, 'w', encoding='utf-8') as f:
         f.write("=" * 80 + "\n")
@@ -445,7 +534,6 @@ def save_reports(report_entries: List[Dict], log_txt_path: str, log_json_path: s
                 "details": report_entries
             }, f, ensure_ascii=False, indent=2)
         print(f"[*] JSON лог сохранен в: {os.path.abspath(log_json_path)}")
-
 
 def main():
     parser = argparse.ArgumentParser(
@@ -485,7 +573,6 @@ def main():
 
     print("-" * 50)
     print(f"Обработка завершена. Изменено файлов: {len(report_entries)}")
-
 
 if __name__ == "__main__":
     main()
