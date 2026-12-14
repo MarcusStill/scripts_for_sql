@@ -1,6 +1,3 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-
 """
 Скрипт приведения SQL-файлов к регламенту Greenplum (проект КХД).
 Регламент: Правила оформления Greenplum.docx:
