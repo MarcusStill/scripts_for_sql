@@ -25,7 +25,7 @@ import argparse
 from datetime import datetime
 from typing import Tuple, List, Set, Dict
 
-# Ключевые слова SQL для приведения к нижнему регистру
+# Ключевые слова SQL для приведения к нижнему регистру (SQLS-CAP-1, SQLS-CAP-5, SQLS-CAP-6)
 SQL_KEYWORDS = {
     "select", "from", "where", "join", "insert", "update", "delete", "create", "alter",
     "group", "order", "having", "limit", "union", "with", "as", "on", "and", "or", "in",
@@ -36,12 +36,12 @@ SQL_KEYWORDS = {
     "ilike", "all", "any", "some", "true", "false", "cascade", "restrict", "replace",
     "distributed", "replicated", "randomly", "partition", "default", "primary", "key",
     "constraint", "check", "unique", "perform", "language", "plpgsql", "do", "returns",
-    "comment", "column", "desc", "asc", "nulls", "first", "last", "set",
-    # Типы данных (SQLS-CAP-6)
+    "comment", "column", "desc", "asc", "nulls", "first", "last", "set", "except",
+    # Типы данных
     "int", "integer", "bigint", "smallint", "numeric", "decimal", "float", "double", "real",
     "char", "varchar", "text", "boolean", "date", "timestamp", "timestamptz", "bytea",
     "json", "jsonb", "uuid", "serial", "bigserial", "array", "interval",
-    # Встроенные функции (SQLS-CAP-3)
+    # Встроенные функции
     "coalesce", "nullif", "sum", "count", "avg", "min", "max", "row_number", "rank",
     "dense_rank", "lag", "lead", "first_value", "last_value", "cast", "convert",
     "substring", "trim", "upper", "lower", "length", "date_trunc", "extract",
@@ -55,6 +55,7 @@ CUSTOM_FUNC_MAP = {
     "fcrudregistredtaskarray": "fCrudRegistredTaskArray",
     "faddandrefreshflow": "fAddAndRefreshFlow",
     "fcrudregisteredtaskparams": "fCrudRegisteredTaskParams",
+    "fcrudflowmanuallinks": "fCrudFlowManualLinks"
 }
 
 SQL_STRICT_RESERVED = {
@@ -68,12 +69,15 @@ RULE_DESCRIPTIONS = {
     "SQLS-REF-4": "Удаление избыточных двойных кавычек вокруг идентификаторов",
     "SQLS-EXP-1": "Замена оператора '!=' на '<>'",
     "SQLS-LAY-10": "Перенос запятых в конец строк (trailing commas)",
-    "SQLS-LAY-14": "Удаление пробелов перед точкой с запятой в конце строки",
-    "SQLS-LAY-16": "Удаление пробелов вокруг оператора приведения типов '::'",
+    "SQLS-LAY-14": "Точка с запятой в конце строки без пробела перед ней",
+    "SQLS-LAY-16": "Удаление пробелов вокруг оператора '::'",
     "SQLS-LAY-23/24": "Нормализация пустых строк",
-    "SQLS-IND-1": "Замена табуляций и базовый отступ 4 пробела для запросов/DDL",
-    "SQLS-MAN-15": "Иерархические отступы в 2 пробела для процедурного PL/pgSQL кода"
+    "SQLS-IND-1": "Замена табуляций на 4 пробела и форматирование запросов",
+    "SQLS-IND-9": "Сохранение исходного форматирования внутри многострочных строковых литералов",
+    "SQLS-MAN-15": "Иерархические отступы (2 пробела) в PL/pgSQL",
+    "SQLS-MAN-18": "Корректное разделение логических блоков пустой строкой"
 }
+
 
 def unquote_safe_identifiers(sql_part: str, applied_rules: Set[str]) -> str:
     def repl(m):
@@ -84,6 +88,7 @@ def unquote_safe_identifiers(sql_part: str, applied_rules: Set[str]) -> str:
         return m.group(0)
 
     return re.sub(r'"([a-z_][a-z0-9_]*)"', repl, sql_part)
+
 
 def format_tokens_in_code_segment(segment: str, applied_rules: Set[str]) -> str:
     if "!=" in segment:
@@ -116,13 +121,14 @@ def format_tokens_in_code_segment(segment: str, applied_rules: Set[str]) -> str:
     segment = unquote_safe_identifiers(segment, applied_rules)
     return segment
 
+
 def format_plpgsql_body(body: str, applied_rules: Set[str]) -> str:
     """
-    Форматирование процедурного блока PL/pgSQL (SQLS-MAN-15):
-    - do, $tag$, begin, end располагаются строго с 1-й позиции (отступ 0).
-    - Между $tag$ и begin пустая строка не ставится.
+    Форматирование процедурного блока PL/pgSQL (SQLS-MAN-15, SQLS-MAN-18):
+    - begin и end располагаются строго с 1-й позиции (отступ 0).
+    - Сразу после begin и перед end НЕТ пустых строк.
     - Операторы внутри begin ... end сдвигаются на 2 пробела.
-    - Аргументы вызовов функций (perform func(...)) сдвигаются на 4 пробела.
+    - Вложенные параметры (например perform) сдвигаются на 4 пробела.
     """
     lines = body.splitlines()
     if not lines:
@@ -134,27 +140,34 @@ def format_plpgsql_body(body: str, applied_rules: Set[str]) -> str:
 
     for line in lines:
         stripped = line.strip()
-        # Пропускаем пустые строки в самом начале (до begin)
+
+        # Пропускаем пустые строки до begin
         if not stripped:
             if in_body:
-                formatted_lines.append("")
+                # Добавляем пустую строку только если предыдущая строка не была пустой и не была begin
+                if formatted_lines and formatted_lines[-1] != "" and formatted_lines[-1] != "begin":
+                    formatted_lines.append("")
             continue
 
         lower_line = stripped.lower()
 
-        # Границы объявления и начала блока
+        # Граница начала блока
         if lower_line in ("begin", "declare") or lower_line.startswith(("begin ", "declare ")):
-            formatted_lines.append(stripped)
+            formatted_lines.append(stripped.lower())
             in_body = True
             continue
 
-        if lower_line.startswith("end;") or lower_line == "end":
-            formatted_lines.append(stripped)
+        # Граница конца блока: склеиваем end и tag, если они были разорваны
+        if lower_line.startswith("end;") or lower_line == "end" or lower_line.startswith("end "):
+            # Удаляем случайную пустую строку прямо перед end (SQLS-MAN-18)
+            while formatted_lines and formatted_lines[-1] == "":
+                formatted_lines.pop()
+            formatted_lines.append(stripped.lower())
             in_body = False
             continue
 
         if in_body:
-            base_indent = 2  # Отступ 2 пробела для PL/pgSQL (SQLS-MAN-15)
+            base_indent = 2  # SQLS-MAN-15
 
             if in_paren_depth > 0:
                 if stripped.startswith(");"):
@@ -172,17 +185,24 @@ def format_plpgsql_body(body: str, applied_rules: Set[str]) -> str:
         else:
             formatted_lines.append(stripped)
 
+    # Убираем trailing пустые строки в конце тела
+    while formatted_lines and formatted_lines[-1] == "":
+        formatted_lines.pop()
+
     applied_rules.add("SQLS-MAN-15")
-    # Соединяем без лишней пустой строки перед begin
-    return "\n" + "\n".join(formatted_lines).strip() + "\n"
+    return "\n" + "\n".join(formatted_lines) + "\n"
+
 
 def tokenize_and_transform_sql(content: str, applied_rules: Set[str]) -> str:
+    """
+    Разбивает файл с соблюдением SQLS-IND-9 (пропуск изменений внутри литералов).
+    """
     token_pattern = re.compile(
-        r"('(?:''|[^'])*')|"                   # Одинарные кавычки (литералы)
-        r"(--[^\r\n]*)|"                     # Однострочные комментарии
-        r"(/\*[\s\S]*?\*/)|"               # Многострочные комментарии
-        r"(\$\$[\s\S]*?\$\$)|"           # Dollar-quoting анонимных блоков
-        r"(\$\w+\$[\s\S]*?\$\w+\$)"    # Именованные dollar-quoting ($primary_key$...)
+        r"('(?:''|[^'])*')|"  # Одинарные кавычки (строковые литералы / динамический SQL)
+        r"(--[^\r\n]*)|"  # Однострочные комментарии
+        r"(/\*[\s\S]*?\*/)|"  # Многострочные комментарии
+        r"(\$\$[\s\S]*?\$\$)|"  # Dollar-quoting анонимных блоков
+        r"(\$\w+\$[\s\S]*?\$\w+\$)"  # Именованные dollar-quoting ($tag$...)
     )
 
     last_end = 0
@@ -194,18 +214,37 @@ def tokenize_and_transform_sql(content: str, applied_rules: Set[str]) -> str:
             chunks.append(format_tokens_in_code_segment(content[last_end:start], applied_rules))
 
         token = match.group(0)
+
         # Обработка анонимных блоков DO $tag$ ... $tag$
         if (token.startswith("$$") and token.endswith("$$")) or (token.startswith("$") and "$" in token[1:]):
             tag_match = re.match(r"^(\$[a-zA-Z0-9_]*\$)([\s\S]*)(\$[a-zA-Z0-9_]*\$)$", token)
             if tag_match:
                 open_tag, body, close_tag = tag_match.groups()
-                # 1. Приведение синтаксиса и токенов внутри PL/pgSQL
+                # Рекурсивно форматируем SQL код внутри DO блока
                 formatted_body = tokenize_and_transform_sql(body, applied_rules)
-                # 2. Выравнивание 2-пробельных отступов PL/pgSQL (SQLS-MAN-15)
+                # Выравниваем отступы PL/pgSQL
                 formatted_body = format_plpgsql_body(formatted_body, applied_rules)
-                chunks.append(f"{open_tag.lower()}{formatted_body}{close_tag.lower()}")
+
+                # Приводим теги к нижнему регистру и проверяем чтобы end и close_tag были на одной строке
+                open_t = open_tag.lower()
+                close_t = close_tag.lower()
+
+                # Если body заканчивается на 'end', аккуратно склеиваем в 'end; close_tag;'
+                b_str = formatted_body.rstrip()
+                if b_str.endswith("end"):
+                    formatted_body = b_str + ";\n"
+
+                chunks.append(f"{open_t}{formatted_body}{close_t}")
             else:
                 chunks.append(token)
+        elif token.startswith("'"):
+            # SQLS-IND-9: Строковые литералы (включая SQL внутри) не ломаем отступами!
+            # Делаем только безопасную замену операторов и известных функций ядра
+            chunk_lit = token
+            for func_lower, func_camel in CUSTOM_FUNC_MAP.items():
+                chunk_lit = re.sub(r'\b' + re.escape(func_lower) + r'\b', func_camel, chunk_lit, flags=re.IGNORECASE)
+            chunks.append(chunk_lit)
+            applied_rules.add("SQLS-IND-9")
         else:
             chunks.append(token)
 
@@ -215,6 +254,7 @@ def tokenize_and_transform_sql(content: str, applied_rules: Set[str]) -> str:
         chunks.append(format_tokens_in_code_segment(content[last_end:], applied_rules))
 
     return "".join(chunks)
+
 
 def align_create_table_ddl(text: str, applied_rules: Set[str]) -> str:
     ct_pattern = re.compile(
@@ -276,10 +316,15 @@ def align_create_table_ddl(text: str, applied_rules: Set[str]) -> str:
 
     return ct_pattern.sub(_format_ct, text)
 
+
 def clean_whitespaces_and_empty_lines(text: str, applied_rules: Set[str]) -> str:
     if '\t' in text:
         applied_rules.add("SQLS-IND-1")
         text = text.replace('\t', '    ')
+
+    # Склеиваем разорванные end и теги долларов:
+    # "end\n$$;" -> "end $$;"
+    text = re.sub(r'\bend\s*\n\s*(\$[a-zA-Z0-9_]*\$;)', r'end \1', text, flags=re.IGNORECASE)
 
     lines = [line.rstrip() for line in text.splitlines()]
     text = "\n".join(lines)
@@ -295,6 +340,7 @@ def clean_whitespaces_and_empty_lines(text: str, applied_rules: Set[str]) -> str
         text = new_text
 
     return text.strip() + "\n"
+
 
 def process_file_content(content: str) -> Tuple[str, List[str]]:
     applied_rules: Set[str] = set()
@@ -313,6 +359,7 @@ def process_file_content(content: str) -> Tuple[str, List[str]]:
 
     rules_sorted = sorted(list(applied_rules))
     return res, rules_sorted
+
 
 def process_directory(root_dir: str, dry_run: bool = False, verbose: bool = True) -> List[Dict]:
     report_entries = []
@@ -374,6 +421,7 @@ def process_directory(root_dir: str, dry_run: bool = False, verbose: bool = True
 
     return report_entries
 
+
 def save_reports(report_entries: List[Dict], log_txt_path: str, log_json_path: str = None):
     with open(log_txt_path, 'w', encoding='utf-8') as f:
         f.write("=" * 80 + "\n")
@@ -400,6 +448,7 @@ def save_reports(report_entries: List[Dict], log_txt_path: str, log_json_path: s
                 "details": report_entries
             }, f, ensure_ascii=False, indent=2)
         print(f"[*] JSON лог сохранен в: {os.path.abspath(log_json_path)}")
+
 
 def main():
     parser = argparse.ArgumentParser(
@@ -439,6 +488,7 @@ def main():
 
     print("-" * 50)
     print(f"Обработка завершена. Изменено файлов: {len(report_entries)}")
+
 
 if __name__ == "__main__":
     main()
