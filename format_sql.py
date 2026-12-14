@@ -1,14 +1,17 @@
 """
-Скрипт приведения SQL-файлов к регламенту Greenplum.
-Формирует подробный отчет (аудит-лог) с фиксацией правил:
-  - SQLS-CAP-1, SQLS-CAP-5, SQLS-CAP-6: Ключевые слова, типы данных, литералы в lower_case.
+Скрипт приведения SQL-файлов к регламенту Greenplum (проект КХД).
+Регламент: Правила оформления Greenplum.docx:
+  - SQLS-CAP-1..6: Все ключевые слова, типы, литералы в lower_case.
   - SQLS-CAP-4: CamelCase пользовательских функций с префиксом «f».
-  - SQLS-REF-4: Удаление избыточных кавычек вокруг идентификаторов.
-  - SQLS-EXP-1: Замена != на <>.
-  - SQLS-LAY-10 / SQLS-IND-1: Выравнивание DDL колонок, 4 пробела, trailing commas.
+  - SQLS-IND-1: Базовый отступ 4 пробела для SQL-запросов и DDL.
+  - SQLS-MAN-15 / SQLS-IND-1: Отступ 2 пробела для PL/pgSQL кода (тела begin ... end).
+  - SQLS-LAY-1..9: Размещение ключевых клауз на отдельных строках.
+  - SQLS-LAY-10: Trailing commas (запятые в конце строки).
   - SQLS-LAY-14: Точка с запятой в конце строки без пробела перед ней.
-  - SQLS-LAY-16: Оператор приведения типа :: без пробелов.
-  - SQLS-LAY-23/24: Нормализация пустых строк.
+  - SQLS-LAY-16..18: Без пробелов вокруг ::, ., скобок функций.
+  - SQLS-EXP-1: Замена != на <>.
+  - SQLS-REF-4: Предпочтение идентификаторам без кавычек.
+  - SQLS-LAY-23..24: Нормализация пустых строк.
 """
 
 import os
@@ -19,7 +22,7 @@ import argparse
 from datetime import datetime
 from typing import Tuple, List, Set, Dict
 
-# Список ключевых слов SQL (SQLS-CAP-1, SQLS-CAP-5, SQLS-CAP-6)
+# Ключевые слова SQL для приведения к нижнему регистру
 SQL_KEYWORDS = {
     "select", "from", "where", "join", "insert", "update", "delete", "create", "alter",
     "group", "order", "having", "limit", "union", "with", "as", "on", "and", "or", "in",
@@ -30,8 +33,8 @@ SQL_KEYWORDS = {
     "ilike", "all", "any", "some", "true", "false", "cascade", "restrict", "replace",
     "distributed", "replicated", "randomly", "partition", "default", "primary", "key",
     "constraint", "check", "unique", "perform", "language", "plpgsql", "do", "returns",
-    "comment", "column", "desc", "asc", "nulls", "first", "last",
-    # Типы данных
+    "comment", "column", "desc", "asc", "nulls", "first", "last", "set",
+    # Типы данных (SQLS-CAP-6)
     "int", "integer", "bigint", "smallint", "numeric", "decimal", "float", "double", "real",
     "char", "varchar", "text", "boolean", "date", "timestamp", "timestamptz", "bytea",
     "json", "jsonb", "uuid", "serial", "bigserial", "array", "interval",
@@ -42,7 +45,7 @@ SQL_KEYWORDS = {
     "to_date", "to_char", "to_number", "now", "current_date", "current_timestamp", "replace"
 }
 
-# Пользовательские функции КХД (SQLS-CAP-4)
+# Пользовательские функции (SQLS-CAP-4)
 CUSTOM_FUNC_MAP = {
     "fcrudtaskgroup": "fCrudTaskGroup",
     "fcrudobjectconstraints": "fCrudObjectConstraints",
@@ -57,15 +60,16 @@ SQL_STRICT_RESERVED = {
 }
 
 RULE_DESCRIPTIONS = {
-    "SQLS-CAP-1/5/6": "Приведение ключевых слов, литералов (null/true/false) и типов данных к нижнему регистру",
+    "SQLS-CAP-1/5/6": "Приведение ключевых слов, литералов и типов данных к нижнему регистру",
     "SQLS-CAP-4": "Приведение пользовательских функций ядра к CamelCase с префиксом 'f'",
     "SQLS-REF-4": "Удаление избыточных двойных кавычек вокруг идентификаторов",
     "SQLS-EXP-1": "Замена оператора '!=' на '<>'",
-    "SQLS-LAY-10": "Перенос запятых в конец строк списка (trailing commas)",
+    "SQLS-LAY-10": "Перенос запятых в конец строк (trailing commas)",
     "SQLS-LAY-14": "Удаление пробелов перед точкой с запятой в конце строки",
     "SQLS-LAY-16": "Удаление пробелов вокруг оператора приведения типов '::'",
-    "SQLS-LAY-23/24": "Нормализация пустых строк и пробелов в конце строк",
-    "SQLS-IND-1": "Замена символов табуляции на 4 пробела и форматирование отступов DDL"
+    "SQLS-LAY-23/24": "Нормализация пустых строк",
+    "SQLS-IND-1": "Замена табуляций и базовый отступ 4 пробела для запросов/DDL",
+    "SQLS-MAN-15": "Иерархические отступы в 2 пробела для процедурного PL/pgSQL кода"
 }
 
 def unquote_safe_identifiers(sql_part: str, applied_rules: Set[str]) -> str:
@@ -79,18 +83,15 @@ def unquote_safe_identifiers(sql_part: str, applied_rules: Set[str]) -> str:
     return re.sub(r'"([a-z_][a-z0-9_]*)"', repl, sql_part)
 
 def format_tokens_in_code_segment(segment: str, applied_rules: Set[str]) -> str:
-    # 1. Замена != на <> (SQLS-EXP-1)
     if "!=" in segment:
         applied_rules.add("SQLS-EXP-1")
         segment = segment.replace("!=", "<>")
 
-    # 2. Убираем пробелы вокруг :: (SQLS-LAY-16)
     new_segment = re.sub(r'\s*::\s*', '::', segment)
     if new_segment != segment:
         applied_rules.add("SQLS-LAY-16")
         segment = new_segment
 
-    # 3. CamelCase для пользовательских функций (SQLS-CAP-4)
     for func_lower, func_camel in CUSTOM_FUNC_MAP.items():
         pattern = re.compile(r'\b' + re.escape(func_lower) + r'\b', flags=re.IGNORECASE)
         if pattern.search(segment):
@@ -99,7 +100,6 @@ def format_tokens_in_code_segment(segment: str, applied_rules: Set[str]) -> str:
                 applied_rules.add("SQLS-CAP-4")
                 segment = new_segment
 
-    # 4. Приведение ключевых слов к нижнему регистру (SQLS-CAP-1, 5, 6)
     def word_repl(match):
         w = match.group(0)
         lw = w.lower()
@@ -110,15 +110,71 @@ def format_tokens_in_code_segment(segment: str, applied_rules: Set[str]) -> str:
         return w
 
     segment = re.sub(r'\b[A-Za-z_][A-Za-z0-9_]*\b', word_repl, segment)
-
-    # 5. Снятие кавычек с безопасных идентификаторов (SQLS-REF-4)
     segment = unquote_safe_identifiers(segment, applied_rules)
-
     return segment
+
+def format_plpgsql_body(body: str, applied_rules: Set[str]) -> str:
+    """
+    Форматирование процедурного блока PL/pgSQL (SQLS-MAN-15):
+    - do, begin, end, declare располагаются строго с 1-й позиции (отступ 0).
+    - Операторы внутри begin ... end сдвигаются на 2 пробела.
+    - Аргументы вызовов функций (perform func(...)) сдвигаются на 4 пробела.
+    """
+    lines = body.splitlines()
+    if not lines:
+        return body
+
+    formatted_lines = []
+    in_paren_depth = 0
+    in_body = False
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            formatted_lines.append("")
+            continue
+
+        lower_line = stripped.lower()
+
+        # Корневые границы блока — строго с 0-й позиции (1-я колонка строки)
+        if lower_line in ("begin", "declare") or lower_line.startswith(("begin ", "declare ")):
+            formatted_lines.append(stripped)
+            in_body = True
+            continue
+
+        if lower_line.startswith("end;") or lower_line == "end":
+            formatted_lines.append(stripped)
+            in_body = False
+            continue
+
+        # Внутренность блока begin ... end
+        if in_body:
+            base_indent = 2  # Сдвиг на 2 пробела согласно SQLS-MAN-15
+
+            # Для аргументов внутри perform (...) делаем отступ 4 пробела
+            if in_paren_depth > 0:
+                if stripped.startswith(");"):
+                    cur_indent = base_indent
+                else:
+                    cur_indent = base_indent + 2
+            else:
+                cur_indent = base_indent
+
+            in_paren_depth += (stripped.count("(") - stripped.count(")"))
+            if in_paren_depth < 0:
+                in_paren_depth = 0
+
+            formatted_lines.append(" " * cur_indent + stripped)
+        else:
+            # Вне begin ... end (например, комментарии или заголовок)
+            formatted_lines.append(stripped)
+
+    applied_rules.add("SQLS-MAN-15")
+    return "\n" + "\n".join(formatted_lines) + "\n"
 
 def tokenize_and_transform_sql(content: str, applied_rules: Set[str]) -> str:
     token_pattern = re.compile(
-        r"('(?:''|[^'])*')|"                   # Одинарные кавычки (строковые литералы)
+        r"('(?:''|[^'])*')|"                   # Одинарные кавычки (литералы)
         r"(--[^\r\n]*)|"                     # Однострочные комментарии
         r"(/\*[\s\S]*?\*/)|"               # Многострочные комментарии
         r"(\$\$[\s\S]*?\$\$)|"           # Dollar-quoting анонимных блоков
@@ -134,12 +190,15 @@ def tokenize_and_transform_sql(content: str, applied_rules: Set[str]) -> str:
             chunks.append(format_tokens_in_code_segment(content[last_end:start], applied_rules))
 
         token = match.group(0)
-        # Обработка содержимого PL/pgSQL dollar-quoted блоков
+        # Обработка анонимных блоков DO $tag$ ... $tag$
         if (token.startswith("$$") and token.endswith("$$")) or (token.startswith("$") and "$" in token[1:]):
             tag_match = re.match(r"^(\$[a-zA-Z0-9_]*\$)([\s\S]*)(\$[a-zA-Z0-9_]*\$)$", token)
             if tag_match:
                 open_tag, body, close_tag = tag_match.groups()
+                # 1. Приведение синтаксиса и токенов внутри PL/pgSQL
                 formatted_body = tokenize_and_transform_sql(body, applied_rules)
+                # 2. Выравнивание 2-пробельных отступов PL/pgSQL (SQLS-MAN-15)
+                formatted_body = format_plpgsql_body(formatted_body, applied_rules)
                 chunks.append(f"{open_tag.lower()}{formatted_body}{close_tag.lower()}")
             else:
                 chunks.append(token)
@@ -211,8 +270,7 @@ def align_create_table_ddl(text: str, applied_rules: Set[str]) -> str:
         res += "\n;"
         return res
 
-    new_text = ct_pattern.sub(_format_ct, text)
-    return new_text
+    return ct_pattern.sub(_format_ct, text)
 
 def clean_whitespaces_and_empty_lines(text: str, applied_rules: Set[str]) -> str:
     if '\t' in text:
@@ -249,7 +307,6 @@ def process_file_content(content: str) -> Tuple[str, List[str]]:
     if res != content and not applied_rules:
         applied_rules.add("SQLS-LAY-23/24")
 
-    # Сортируем правила для читаемости
     rules_sorted = sorted(list(applied_rules))
     return res, rules_sorted
 
@@ -314,10 +371,9 @@ def process_directory(root_dir: str, dry_run: bool = False, verbose: bool = True
     return report_entries
 
 def save_reports(report_entries: List[Dict], log_txt_path: str, log_json_path: str = None):
-    # 1. Запись текстового человекочитаемого лога
     with open(log_txt_path, 'w', encoding='utf-8') as f:
         f.write("=" * 80 + "\n")
-        f.write(f"ОТЧЕТ ПРИВЕДЕНИЯ SQL К РЕГЛАМЕНТУ GREENPLUM КХД\n")
+        f.write("ОТЧЕТ ПРИВЕДЕНИЯ SQL К РЕГЛАМЕНТУ GREENPLUM КХД\n")
         f.write(f"Дата и время запуска: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
         f.write(f"Всего файлов с правками: {len(report_entries)}\n")
         f.write("=" * 80 + "\n\n")
@@ -332,7 +388,6 @@ def save_reports(report_entries: List[Dict], log_txt_path: str, log_json_path: s
 
     print(f"[*] Текстовый лог сохранен в: {os.path.abspath(log_txt_path)}")
 
-    # 2. Опциональный JSON-лог (удобен для CI/CD артефактов)
     if log_json_path:
         with open(log_json_path, 'w', encoding='utf-8') as f:
             json.dump({
