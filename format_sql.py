@@ -1,15 +1,25 @@
 """
 Скрипт приведения SQL-файлов к регламенту Greenplum.
-Разработан на основании документа «Правила оформления Greenplum.docx».
+Формирует подробный отчет (аудит-лог) с фиксацией правил:
+  - SQLS-CAP-1, SQLS-CAP-5, SQLS-CAP-6: Ключевые слова, типы данных, литералы в lower_case.
+  - SQLS-CAP-4: CamelCase пользовательских функций с префиксом «f».
+  - SQLS-REF-4: Удаление избыточных кавычек вокруг идентификаторов.
+  - SQLS-EXP-1: Замена != на <>.
+  - SQLS-LAY-10 / SQLS-IND-1: Выравнивание DDL колонок, 4 пробела, trailing commas.
+  - SQLS-LAY-14: Точка с запятой в конце строки без пробела перед ней.
+  - SQLS-LAY-16: Оператор приведения типа :: без пробелов.
+  - SQLS-LAY-23/24: Нормализация пустых строк.
 """
 
 import os
 import sys
 import re
+import json
 import argparse
-from typing import Tuple, List
+from datetime import datetime
+from typing import Tuple, List, Set, Dict
 
-# Список ключевых слов SQL (нижний регистр)
+# Список ключевых слов SQL (SQLS-CAP-1, SQLS-CAP-5, SQLS-CAP-6)
 SQL_KEYWORDS = {
     "select", "from", "where", "join", "insert", "update", "delete", "create", "alter",
     "group", "order", "having", "limit", "union", "with", "as", "on", "and", "or", "in",
@@ -21,7 +31,7 @@ SQL_KEYWORDS = {
     "distributed", "replicated", "randomly", "partition", "default", "primary", "key",
     "constraint", "check", "unique", "perform", "language", "plpgsql", "do", "returns",
     "comment", "column", "desc", "asc", "nulls", "first", "last",
-    # Типы данных (SQLS-CAP-6)
+    # Типы данных
     "int", "integer", "bigint", "smallint", "numeric", "decimal", "float", "double", "real",
     "char", "varchar", "text", "boolean", "date", "timestamp", "timestamptz", "bytea",
     "json", "jsonb", "uuid", "serial", "bigserial", "array", "interval",
@@ -32,7 +42,7 @@ SQL_KEYWORDS = {
     "to_date", "to_char", "to_number", "now", "current_date", "current_timestamp", "replace"
 }
 
-# Пользовательские функции КХД (CamelCase с лидирующим 'f' согласно SQLS-CAP-4)
+# Пользовательские функции КХД (SQLS-CAP-4)
 CUSTOM_FUNC_MAP = {
     "fcrudtaskgroup": "fCrudTaskGroup",
     "fcrudobjectconstraints": "fCrudObjectConstraints",
@@ -41,54 +51,72 @@ CUSTOM_FUNC_MAP = {
     "fcrudregisteredtaskparams": "fCrudRegisteredTaskParams",
 }
 
-# Зарезервированные слова, которые нельзя случайно лишить кавычек
 SQL_STRICT_RESERVED = {
     "user", "group", "order", "table", "column", "check", "constraint", "primary", "key",
     "select", "from", "where", "into", "all", "distinct", "limit", "offset", "with"
 }
 
-def unquote_safe_identifiers(sql_part: str) -> str:
-    """Удаляет лишние двойные кавычки вокруг простых snake_case идентификаторов (SQLS-REF-4)."""
+RULE_DESCRIPTIONS = {
+    "SQLS-CAP-1/5/6": "Приведение ключевых слов, литералов (null/true/false) и типов данных к нижнему регистру",
+    "SQLS-CAP-4": "Приведение пользовательских функций ядра к CamelCase с префиксом 'f'",
+    "SQLS-REF-4": "Удаление избыточных двойных кавычек вокруг идентификаторов",
+    "SQLS-EXP-1": "Замена оператора '!=' на '<>'",
+    "SQLS-LAY-10": "Перенос запятых в конец строк списка (trailing commas)",
+    "SQLS-LAY-14": "Удаление пробелов перед точкой с запятой в конце строки",
+    "SQLS-LAY-16": "Удаление пробелов вокруг оператора приведения типов '::'",
+    "SQLS-LAY-23/24": "Нормализация пустых строк и пробелов в конце строк",
+    "SQLS-IND-1": "Замена символов табуляции на 4 пробела и форматирование отступов DDL"
+}
+
+def unquote_safe_identifiers(sql_part: str, applied_rules: Set[str]) -> str:
     def repl(m):
         ident = m.group(1)
         if ident.islower() and ident not in SQL_STRICT_RESERVED:
+            applied_rules.add("SQLS-REF-4")
             return ident
         return m.group(0)
 
     return re.sub(r'"([a-z_][a-z0-9_]*)"', repl, sql_part)
 
-def format_tokens_in_code_segment(segment: str) -> str:
-    """Обрабатывает ключевые слова, функции, типы и операторы в чистом SQL коде."""
+def format_tokens_in_code_segment(segment: str, applied_rules: Set[str]) -> str:
     # 1. Замена != на <> (SQLS-EXP-1)
-    segment = segment.replace("!=", "<>")
+    if "!=" in segment:
+        applied_rules.add("SQLS-EXP-1")
+        segment = segment.replace("!=", "<>")
 
-    # 2. Убираем пробелы вокруг приведения типа :: (SQLS-LAY-16)
-    segment = re.sub(r'\s*::\s*', '::', segment)
+    # 2. Убираем пробелы вокруг :: (SQLS-LAY-16)
+    new_segment = re.sub(r'\s*::\s*', '::', segment)
+    if new_segment != segment:
+        applied_rules.add("SQLS-LAY-16")
+        segment = new_segment
 
     # 3. CamelCase для пользовательских функций (SQLS-CAP-4)
     for func_lower, func_camel in CUSTOM_FUNC_MAP.items():
-        segment = re.sub(r'\b' + re.escape(func_lower) + r'\b', func_camel, segment, flags=re.IGNORECASE)
+        pattern = re.compile(r'\b' + re.escape(func_lower) + r'\b', flags=re.IGNORECASE)
+        if pattern.search(segment):
+            new_segment = pattern.sub(func_camel, segment)
+            if new_segment != segment:
+                applied_rules.add("SQLS-CAP-4")
+                segment = new_segment
 
-    # 4. Приведение SQL-ключевых слов к нижнему регистру (SQLS-CAP-1, SQLS-CAP-5, SQLS-CAP-6)
+    # 4. Приведение ключевых слов к нижнему регистру (SQLS-CAP-1, 5, 6)
     def word_repl(match):
         w = match.group(0)
         lw = w.lower()
         if lw in SQL_KEYWORDS:
+            if w != lw:
+                applied_rules.add("SQLS-CAP-1/5/6")
             return lw
         return w
 
     segment = re.sub(r'\b[A-Za-z_][A-Za-z0-9_]*\b', word_repl, segment)
 
-    # 5. Снятие кавычек с простых идентификаторов (SQLS-REF-4)
-    segment = unquote_safe_identifiers(segment)
+    # 5. Снятие кавычек с безопасных идентификаторов (SQLS-REF-4)
+    segment = unquote_safe_identifiers(segment, applied_rules)
 
     return segment
 
-def tokenize_and_transform_sql(content: str) -> str:
-    """
-    Разбивает файл на защищенные блоки (литералы '...', комментарии -- и /* */, доллар-квоты $$)
-    и форматирует только реальный SQL код.
-    """
+def tokenize_and_transform_sql(content: str, applied_rules: Set[str]) -> str:
     token_pattern = re.compile(
         r"('(?:''|[^'])*')|"                   # Одинарные кавычки (строковые литералы)
         r"(--[^\r\n]*)|"                     # Однострочные комментарии
@@ -103,15 +131,15 @@ def tokenize_and_transform_sql(content: str) -> str:
     for match in token_pattern.finditer(content):
         start, end = match.span()
         if start > last_end:
-            chunks.append(format_tokens_in_code_segment(content[last_end:start]))
+            chunks.append(format_tokens_in_code_segment(content[last_end:start], applied_rules))
 
         token = match.group(0)
-        # Если это dollar-quoted блок (тело PL/pgSQL), форматируем внутренний SQL
+        # Обработка содержимого PL/pgSQL dollar-quoted блоков
         if (token.startswith("$$") and token.endswith("$$")) or (token.startswith("$") and "$" in token[1:]):
             tag_match = re.match(r"^(\$[a-zA-Z0-9_]*\$)([\s\S]*)(\$[a-zA-Z0-9_]*\$)$", token)
             if tag_match:
                 open_tag, body, close_tag = tag_match.groups()
-                formatted_body = tokenize_and_transform_sql(body)
+                formatted_body = tokenize_and_transform_sql(body, applied_rules)
                 chunks.append(f"{open_tag.lower()}{formatted_body}{close_tag.lower()}")
             else:
                 chunks.append(token)
@@ -121,18 +149,11 @@ def tokenize_and_transform_sql(content: str) -> str:
         last_end = end
 
     if last_end < len(content):
-        chunks.append(format_tokens_in_code_segment(content[last_end:]))
+        chunks.append(format_tokens_in_code_segment(content[last_end:], applied_rules))
 
     return "".join(chunks)
 
-def align_create_table_ddl(text: str) -> str:
-    """
-    Форматирует DDL создания таблиц (create table):
-    - Отступ 4 пробела для списка колонок (SQLS-IND-1)
-    - Выравнивание типов колонок
-    - Запятые в конце строки (trailing, SQLS-LAY-10)
-    - Параметры with (...) и distributed by (...) в нижнем регистре
-    """
+def align_create_table_ddl(text: str, applied_rules: Set[str]) -> str:
     ct_pattern = re.compile(
         r'(create\s+table\s+(?:if\s+not\s+exists\s+)?)([a-zA-Z0-9_\.]+)\s*\(([\s\S]*?)\)\s*(with\s*\([^\)]*\))?\s*(distributed\s+by\s*\([^\)]*\))?\s*;',
         re.IGNORECASE
@@ -158,6 +179,7 @@ def align_create_table_ddl(text: str) -> str:
                 col_name, col_type = parts[0], parts[1]
                 if col_name.startswith('"') and col_name.endswith('"'):
                     col_name = col_name[1:-1]
+                    applied_rules.add("SQLS-REF-4")
                 cols.append((col_name, col_type.lower()))
             else:
                 cols.append((col_expr, ""))
@@ -174,6 +196,8 @@ def align_create_table_ddl(text: str) -> str:
                 else:
                     formatted_lines.append(f"    {name}{comma}")
             body_formatted = "\n".join(formatted_lines)
+            applied_rules.add("SQLS-IND-1")
+            applied_rules.add("SQLS-LAY-10")
         else:
             body_formatted = body
 
@@ -181,61 +205,83 @@ def align_create_table_ddl(text: str) -> str:
         if with_clause:
             res += f"\n{with_clause.lower()}"
         if dist_clause:
-            dist_clean = unquote_safe_identifiers(dist_clause.lower())
+            dist_clean = unquote_safe_identifiers(dist_clause.lower(), applied_rules)
             dist_clean = re.sub(r'distributed\s+by\s*\(', 'distributed by (', dist_clean)
             res += f"\n{dist_clean}"
         res += "\n;"
         return res
 
-    return ct_pattern.sub(_format_ct, text)
+    new_text = ct_pattern.sub(_format_ct, text)
+    return new_text
 
-def clean_whitespaces_and_empty_lines(text: str) -> str:
-    """
-    SQLS-IND-1: Замена табов на 4 пробела.
-    SQLS-LAY-14: Точка с запятой в конце строки без пробела перед ней.
-    SQLS-LAY-23: Не более 2 пустых строк между операторами.
-    SQLS-LAY-24: Не более 1 пустой строки внутри оператора.
-    """
-    text = text.replace('\t', '    ')
+def clean_whitespaces_and_empty_lines(text: str, applied_rules: Set[str]) -> str:
+    if '\t' in text:
+        applied_rules.add("SQLS-IND-1")
+        text = text.replace('\t', '    ')
+
     lines = [line.rstrip() for line in text.splitlines()]
     text = "\n".join(lines)
-    text = re.sub(r'[ \t]+;', ';', text)
-    text = re.sub(r'\n{4,}', '\n\n\n', text)
+
+    new_text = re.sub(r'[ \t]+;', ';', text)
+    if new_text != text:
+        applied_rules.add("SQLS-LAY-14")
+        text = new_text
+
+    new_text = re.sub(r'\n{4,}', '\n\n\n', text)
+    if new_text != text:
+        applied_rules.add("SQLS-LAY-23/24")
+        text = new_text
+
     return text.strip() + "\n"
 
-def process_file_content(content: str) -> str:
-    """Главная процедура комплексной обработки содержимого SQL."""
-    res = content.replace('\t', '    ')
-    res = tokenize_and_transform_sql(res)
-    res = align_create_table_ddl(res)
-    res = clean_whitespaces_and_empty_lines(res)
-    return res
+def process_file_content(content: str) -> Tuple[str, List[str]]:
+    applied_rules: Set[str] = set()
 
-def process_directory(root_dir: str, dry_run: bool = False, verbose: bool = True) -> Tuple[int, int]:
-    """Рекурсивный обход корневого каталога и обработка всех .sql файлов."""
-    scanned_count = 0
-    modified_count = 0
+    res = content
+    if '\t' in res:
+        applied_rules.add("SQLS-IND-1")
+        res = res.replace('\t', '    ')
 
-    print(f"[*] Начало сканирования каталога: {os.path.abspath(root_dir)}")
+    res = tokenize_and_transform_sql(res, applied_rules)
+    res = align_create_table_ddl(res, applied_rules)
+    res = clean_whitespaces_and_empty_lines(res, applied_rules)
+
+    if res != content and not applied_rules:
+        applied_rules.add("SQLS-LAY-23/24")
+
+    # Сортируем правила для читаемости
+    rules_sorted = sorted(list(applied_rules))
+    return res, rules_sorted
+
+def process_directory(root_dir: str, dry_run: bool = False, verbose: bool = True) -> List[Dict]:
+    report_entries = []
+
+    print(f"[*] Начало сканирования: {os.path.abspath(root_dir)}")
     if dry_run:
-        print("[!] Режим DRY-RUN (файлы не будут перезаписаны)")
+        print("[!] Режим DRY-RUN (файлы не модифицируются)")
 
     for dirpath, _, filenames in os.walk(root_dir):
         for filename in filenames:
             if filename.lower().endswith(".sql"):
-                scanned_count += 1
                 filepath = os.path.join(dirpath, filename)
+                rel_path = os.path.relpath(filepath, root_dir)
                 try:
                     with open(filepath, 'r', encoding='utf-8') as f:
                         original_content = f.read()
 
-                    formatted_content = process_file_content(original_content)
+                    formatted_content, rules = process_file_content(original_content)
 
                     if formatted_content != original_content:
-                        modified_count += 1
-                        rel_path = os.path.relpath(filepath, root_dir)
+                        entry = {
+                            "file": rel_path,
+                            "rules": rules,
+                            "rules_desc": [f"{r} ({RULE_DESCRIPTIONS.get(r, '')})" for r in rules]
+                        }
+                        report_entries.append(entry)
+
                         if verbose:
-                            print(f"[MODIFIED] {rel_path}")
+                            print(f"[MODIFIED] {rel_path} -> Правила: {', '.join(rules)}")
+
                         if not dry_run:
                             with open(filepath, 'w', encoding='utf-8') as f:
                                 f.write(formatted_content)
@@ -243,12 +289,20 @@ def process_directory(root_dir: str, dry_run: bool = False, verbose: bool = True
                     try:
                         with open(filepath, 'r', encoding='cp1251') as f:
                             original_content = f.read()
-                        formatted_content = process_file_content(original_content)
+
+                        formatted_content, rules = process_file_content(original_content)
+
                         if formatted_content != original_content:
-                            modified_count += 1
-                            rel_path = os.path.relpath(filepath, root_dir)
+                            entry = {
+                                "file": rel_path,
+                                "rules": rules,
+                                "encoding_converted": "cp1251 -> utf-8"
+                            }
+                            report_entries.append(entry)
+
                             if verbose:
-                                print(f"[MODIFIED (cp1251->utf-8)] {rel_path}")
+                                print(f"[MODIFIED (cp1251)] {rel_path} -> Правила: {', '.join(rules)}")
+
                             if not dry_run:
                                 with open(filepath, 'w', encoding='utf-8') as f:
                                     f.write(formatted_content)
@@ -257,40 +311,75 @@ def process_directory(root_dir: str, dry_run: bool = False, verbose: bool = True
                 except Exception as e:
                     print(f"[ERROR] Ошибка обработки {filepath}: {e}", file=sys.stderr)
 
-    return scanned_count, modified_count
+    return report_entries
+
+def save_reports(report_entries: List[Dict], log_txt_path: str, log_json_path: str = None):
+    # 1. Запись текстового человекочитаемого лога
+    with open(log_txt_path, 'w', encoding='utf-8') as f:
+        f.write("=" * 80 + "\n")
+        f.write(f"ОТЧЕТ ПРИВЕДЕНИЯ SQL К РЕГЛАМЕНТУ GREENPLUM КХД\n")
+        f.write(f"Дата и время запуска: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
+        f.write(f"Всего файлов с правками: {len(report_entries)}\n")
+        f.write("=" * 80 + "\n\n")
+
+        for idx, item in enumerate(report_entries, 1):
+            f.write(f"{idx}. Файл: {item['file']}\n")
+            f.write("   Примененные правила:\n")
+            for r in item["rules"]:
+                desc = RULE_DESCRIPTIONS.get(r, "Форматирование по регламенту")
+                f.write(f"     - [{r}] {desc}\n")
+            f.write("\n")
+
+    print(f"[*] Текстовый лог сохранен в: {os.path.abspath(log_txt_path)}")
+
+    # 2. Опциональный JSON-лог (удобен для CI/CD артефактов)
+    if log_json_path:
+        with open(log_json_path, 'w', encoding='utf-8') as f:
+            json.dump({
+                "timestamp": datetime.now().isoformat(),
+                "total_modified": len(report_entries),
+                "details": report_entries
+            }, f, ensure_ascii=False, indent=2)
+        print(f"[*] JSON лог сохранен в: {os.path.abspath(log_json_path)}")
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Форматирование SQL-скриптов под регламент Greenplum КХД."
+        description="Форматирование SQL-скриптов под регламент Greenplum КХД с логом аудита."
     )
     parser.add_argument(
         "directory",
         nargs="?",
         default=".",
-        help="Корневая директория для поиска .sql файлов (по умолчанию: текущая папка)"
+        help="Корневая директория проекта (по умолчанию: текущая)"
+    )
+    parser.add_argument(
+        "--log",
+        default="format_changes.log",
+        help="Имя файла для текстового лога (по умолчанию: format_changes.log)"
+    )
+    parser.add_argument(
+        "--json-log",
+        default=None,
+        help="Дополнительно сформировать JSON-отчет (например: report.json)"
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Запустить проверку без изменения файлов на диске"
     )
-    parser.add_argument(
-        "--quiet",
-        action="store_true",
-        help="Минимальный вывод информации"
-    )
 
     args = parser.parse_args()
 
-    scanned, modified = process_directory(
+    report_entries = process_directory(
         root_dir=args.directory,
         dry_run=args.dry_run,
-        verbose=not args.quiet
+        verbose=True
     )
 
+    save_reports(report_entries, args.log, args.json_log)
+
     print("-" * 50)
-    print(f"Готово. Всего SQL-файлов найдено: {scanned}")
-    print(f"Файлов изменено/требует правок: {modified}")
+    print(f"Обработка завершена. Изменено файлов: {len(report_entries)}")
 
 if __name__ == "__main__":
     main()
